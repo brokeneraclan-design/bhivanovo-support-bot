@@ -1,0 +1,6 @@
+token.txt
+bot.log
+__pycache__/
+*.pyc
+README.md
+DEPLOY_CLOUD.md
