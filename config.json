@@ -1,0 +1,68 @@
+{
+  "chats": [
+    "@Zero_bhivanovo",
+    "@Reflex_bhivanovo",
+    "@Vast__bhivanovo",
+    "@Limitless_bhivanovo"
+  ],
+
+  "schedule_msk": ["09:00", "14:00", "19:00"],
+
+  "scheduled_message": "Все актуальные и свежие новости по барахолкам Иваново ты можешь найти здесь\nhttps://t.me/Bh_Ivanovo37\nВсем густого пара~\n\nВнимание!\nАктуальный список барахолок Ивановской области:\nВейп барахолки по Ивановской области:\n@Zero_bhivanovo\n@Reflex_bhivanovo\n\nБарахолки любой категории по Ивановской области:\n@Vast__bhivanovo\n@Limitless_bhivanovo\n\nПо всем вопросам писать @Rezenski\n\nПриветствую!\nИщу тебя | Иваново\nДанный канал снова возвращается. Заводи друзей, отношения, знакомства в новом открывшемся Telegram-канале:\n@Search_Ivanovo37",
+
+  "scheduled_photo": "",
+  "split_scheduled_message": false,
+
+  "delete_offending_message": true,
+  "restrict_minutes": 0,
+  "post_restriction_notice": true,
+  "notice_text": "🚫 <b>{user}</b> ограничен(а): запрещено писать и отправлять медиасообщения.\nПричина: {reason}",
+
+  "block_links": true,
+  "allowed_links": [
+    "t.me/Bh_Ivanovo37",
+    "t.me/Zero_bhivanovo",
+    "t.me/Reflex_bhivanovo",
+    "t.me/Vast__bhivanovo",
+    "t.me/Limitless_bhivanovo",
+    "t.me/Rezenski",
+    "t.me/Search_Ivanovo37"
+  ],
+
+  "flood_enabled": true,
+  "flood_threshold": 3,
+  "flood_window_sec": 60,
+
+  "forbidden_patterns": [
+    "жду личные",
+    "жду в личные",
+    "залетай в лс",
+    "напиши в лс",
+    "писать в лс",
+    "сходи в личку",
+    "в личку сейчас",
+    "поделюсь мяу",
+    "альтушк",
+    "нужны лаве",
+    "закрой тему без напряга",
+    "ищу парней на ремонт",
+    "докину на сиги",
+    "сразу \\+ докину",
+    "кто хочет \\d+\\s*(?:к|тыс|тысяч|руб|баксов|\\$|₽)",
+    "(?:ищу|нужны|ищу someone|найду) (?:парней|мужиков|девушек) на (?:сегодня|вечер|ночь)"
+  ],
+
+  "money_signals": [
+    "\\b\\d+\\s*(?:к|тыс|тысяч|руб|рублей|баксов|бабок|\\$|₽)\\b",
+    "деньг", "оплат", "заработок", "подработк", "сразу", "баксов"
+  ],
+
+  "contact_signals": [
+    "в личные", "личные", "залетай", "жду", "сразу", "без напряга",
+    "максимум час", "на сегодня", "ищу парней", "сделаем", "присмотрит"
+  ],
+
+  "compound_rule_enabled": true,
+
+  "ignored_user_ids": []
+}
