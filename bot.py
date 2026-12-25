@@ -150,6 +150,49 @@ def restriction_permissions() -> ChatPermissions:
         can_add_web_page_previews=False,
     )
 
+def format_user(user) -> str:
+    name = escape(user.full_name or "—")
+    username = f"@{escape(user.username)}" if user.username else "—"
+    return f"{name} ({username}, ID <code>{user.id}</code>)"
+
+
+async def send_violation_report(
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    chat,
+    user,
+    reason: str,
+    message_text: str,
+) -> None:
+    if not cfg.get("report_enabled", True):
+        return
+    target = get_report_chat_id()
+    if not target:
+        return
+    now = datetime.now(MSK).strftime("%Y-%m-%d %H:%M:%S %Z")
+    chat_title = escape(chat.title or str(chat.id))
+    chat_username = f" (@{escape(chat.username)})" if getattr(chat, "username", None) else ""
+    text = (message_text or "").strip()
+    if len(text) > 3500:
+        text = text[:3500] + "…"
+    report = (
+        "🚨 <b>Отчёт о нарушении</b>\n\n"
+        f"<b>Чат:</b> {chat_title}{chat_username} (<code>{chat.id}</code>)\n"
+        f"<b>Время (МСК):</b> {escape(now)}\n"
+        f"<b>Нарушитель:</b> {format_user(user)}\n"
+        f"<b>Причина:</b> {escape(reason)}\n\n"
+        f"<b>Сообщение нарушителя:</b>\n<pre>{escape(text) if text else '— (без текста/только медиа)'}</pre>"
+    )
+    try:
+        await context.bot.send_message(chat_id=target, text=report, parse_mode="HTML")
+    except TelegramError as e:
+        logger.error(
+            "Не удалось отправить отчёт в %s: %s. "
+            "Убедитесь, что @Rezenski написал боту /start в личные сообщения.",
+            target, e,
+        )
+
+
 
 def full_permissions() -> ChatPermissions:
     return ChatPermissions(
@@ -215,6 +258,14 @@ async def moderate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         user.full_name, user.username, chat.title or chat.id, reason, normalize(text)[:200]
     )
 
+    await send_violation_report(
+        context,
+        chat=chat,
+        user=user,
+        reason=reason,
+        message_text=text,
+    )
+
     if cfg.get("post_restriction_notice", True):
         template = cfg.get("notice_text", "🚫 {user} ограничен(а): {reason}")
         notice = template.format(user=user.mention_html(), reason=escape(reason))
@@ -278,6 +329,32 @@ async def scheduler_loop(app: Application) -> None:
         await asyncio.sleep((when - now).total_seconds())
         await send_scheduled(app)
         await asyncio.sleep(10)  # защита от повторной отправки при скачке часов
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global runtime_report_chat_id
+    chat = update.effective_chat
+    user = update.effective_user
+    if not chat or not user:
+        return
+    if chat.type == "private":
+        target = report_target_username()
+        if target and (user.username or "").lower() == target:
+            runtime_report_chat_id = chat.id
+            await update.message.reply_text(
+                "Готово. Я буду присылать вам сюда отчёты о нарушениях "
+                "(сообщение, время МСК, username/ID нарушителя).\n\n"
+                f"Ваш chat_id: {chat.id} (можно сохранить в REPORT_CHAT_ID на Render, "
+                "чтобы отчёты не терялись после перезапуска)."
+            )
+            logger.info("Отчёты будут отправляться в личный чат %s (@%s, id=%s)", user.full_name, user.username, chat.id)
+            return
+        await update.message.reply_text(
+            "Этот бот модерирует чаты барахолок Иваново. "
+            "Отчёты о нарушениях получает администратор."
+        )
+        return
+    await update.message.reply_text("Бот работает. Используйте /status (для админов чата).")
 
 
 async def cmd_chatid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -362,6 +439,7 @@ async def on_startup(app: Application) -> None:
             logger.warning("Не удалось получить %s: %s (будет проверять по username)", target, e)
 
     await app.bot.set_my_commands([
+        BotCommand("start", "Запуск / регистрация для отчётов"),
         BotCommand("status", "Статус бота"),
         BotCommand("patterns", "Список запрещённых паттернов"),
         BotCommand("addpattern", "Добавить паттерн (админам)"),
@@ -380,6 +458,13 @@ async def on_shutdown(app: Application) -> None:
             pass
 
 
+runtime_report_chat_id: int | None = None
+
+
+def report_target_username() -> str:
+    return str(cfg.get("report_to", "")).lstrip("@").strip().lower()
+
+
 def get_token() -> str:
     token = os.environ.get("BOT_TOKEN", "").strip()
     if not token and TOKEN_FILE.exists():
@@ -390,6 +475,20 @@ def get_token() -> str:
             "или задайте переменную окружения BOT_TOKEN."
         )
     return token
+
+
+def get_report_chat_id() -> str | int | None:
+    global runtime_report_chat_id
+    env = os.environ.get("REPORT_CHAT_ID", "").strip()
+    if env:
+        return int(env) if env.lstrip("-").isdigit() else env
+    cfg_val = cfg.get("report_chat_id")
+    if cfg_val not in (None, "", 0):
+        return cfg_val
+    if runtime_report_chat_id:
+        return runtime_report_chat_id
+    target = cfg.get("report_to")
+    return target or None
 
 
 def start_health_server() -> None:
@@ -424,9 +523,13 @@ def main() -> None:
             logging.FileHandler(LOG_PATH, encoding="utf-8"),
         ],
     )
+    # Не логировать URL с токеном бота
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("telegram.ext").setLevel(logging.INFO)
     load_config()
     start_health_server()
     app = Application.builder().token(get_token()).build()
+    app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("chatid", cmd_chatid))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("patterns", cmd_patterns))
