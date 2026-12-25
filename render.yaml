@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: bhivanovo-support-bot
+    runtime: docker
+    plan: free
+    region: frankfurt
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: PORT
+        value: "10000"
