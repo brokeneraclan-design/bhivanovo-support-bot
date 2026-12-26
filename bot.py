@@ -33,12 +33,13 @@ from pathlib import Path
 
 from telegram import BotCommand, ChatPermissions, Update
 from telegram.error import BadRequest, Forbidden, TelegramError
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 TOKEN_FILE = BASE_DIR / "token.txt"
 LOG_PATH = BASE_DIR / "bot.log"
+ADS_PATH = BASE_DIR / "ads.json"
 
 # Москва не использует летнее время, поэтому фиксированный UTC+3 всегда точен.
 MSK = timezone(timedelta(hours=3), "MSK")
@@ -54,6 +55,8 @@ restrictions_count = 0
 scheduler_task: asyncio.Task | None = None
 chat_ids: set[int] = set()
 chat_usernames: set[str] = set()
+ad_drafts: dict[int, dict] = {}
+ads_last_sent: dict[str, str] = {}  # key -> YYYY-MM-DD HH:MM
 
 
 def load_config() -> None:
@@ -330,14 +333,258 @@ async def send_scheduled(app: Application) -> None:
             logger.error("Ошибка отправки в %s: %s", target, e)
 
 
+
+def load_ads() -> list[dict]:
+    if not ADS_PATH.exists():
+        return []
+    try:
+        data = json.loads(ADS_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception as e:
+        logger.error("Не удалось прочитать ads.json: %s", e)
+        return []
+
+
+def save_ads(ads: list[dict]) -> None:
+    ADS_PATH.write_text(json.dumps(ads, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def is_admin_user(user_id: int) -> bool:
+    allowed = set(cfg.get("admin_user_ids", []))
+    report = cfg.get("report_chat_id")
+    if isinstance(report, int):
+        allowed.add(report)
+    elif isinstance(report, str) and report.lstrip("-").isdigit():
+        allowed.add(int(report))
+    env = os.environ.get("REPORT_CHAT_ID", "").strip()
+    if env.lstrip("-").isdigit():
+        allowed.add(int(env))
+    # Если список пуст — разрешаем (но лучше задать REPORT_CHAT_ID/admin_user_ids).
+    return (not allowed) or (user_id in allowed)
+
+
+def ad_time_keyboard(selected: set[str]):
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    rows = []
+    row = []
+    for h in range(24):
+        t = f"{h:02d}:00"
+        mark = "🟩" if t in selected else "⬜"
+        row.append(InlineKeyboardButton(f"{mark}{h:02d}:00", callback_data=f"ad_t:{t}"))
+        if len(row) == 4:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([InlineKeyboardButton("✅ Сохранить", callback_data="ad_save"),
+                 InlineKeyboardButton("❌ Отмена", callback_data="ad_cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def cmd_ad(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    user = update.effective_user
+    msg = update.effective_message
+    if not chat or not user or not msg:
+        return
+    if chat.type != "private":
+        await msg.reply_text("Команду /ad используйте в личке с ботом.")
+        return
+    if not is_admin_user(user.id):
+        await msg.reply_text("Недостаточно прав.")
+        return
+    ad_drafts[user.id] = {"stage": "collecting", "messages": [], "times": set()}
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    await msg.reply_text(
+        "Пришлите от 1 до 5 сообщений, которые нужно рассылать (текст/фото/видео и т.д.).\n"
+        "Когда закончите — нажмите кнопку «Готово».",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Готово", callback_data="ad_done"),
+                                            InlineKeyboardButton("❌ Отмена", callback_data="ad_cancel")]]),
+    )
+
+
+async def cmd_adlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    user = update.effective_user
+    if not msg or not user or not is_admin_user(user.id):
+        return
+    ads = load_ads()
+    if not ads:
+        await msg.reply_text("Рассылок нет.")
+        return
+    lines = []
+    for i, ad in enumerate(ads, 1):
+        times = ", ".join(ad.get("times", [])) or "—"
+        cnt = len(ad.get("messages", []))
+        status = "вкл" if ad.get("enabled", True) else "выкл"
+        lines.append(f"{i}. [{status}] {cnt} сообщ., время: {times} (id={ad.get('id')})")
+    lines.append("\nУдалить: /addel <id>")
+    await msg.reply_text("\n".join(lines))
+
+
+async def cmd_addel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    user = update.effective_user
+    if not msg or not user or not is_admin_user(user.id):
+        return
+    if not context.args:
+        await msg.reply_text("Использование: /addel <id>")
+        return
+    ad_id = context.args[0].strip()
+    ads = load_ads()
+    new_ads = [a for a in ads if str(a.get("id")) != ad_id]
+    if len(new_ads) == len(ads):
+        await msg.reply_text("Рассылка с таким id не найдена.")
+        return
+    save_ads(new_ads)
+    await msg.reply_text(f"Рассылка {ad_id} удалена.")
+
+
+async def handle_ad_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    user = update.effective_user
+    msg = update.effective_message
+    if not chat or not user or not msg or chat.type != "private":
+        return
+    draft = ad_drafts.get(user.id)
+    if not draft or draft.get("stage") != "collecting":
+        return
+    if msg.text and msg.text.startswith("/"):
+        return
+    messages = draft["messages"]
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    if len(messages) >= 5:
+        await msg.reply_text("Уже добавлено 5 сообщений. Нажмите «Готово».",
+                             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Готово", callback_data="ad_done"),
+                                                                 InlineKeyboardButton("❌ Отмена", callback_data="ad_cancel")]]))
+        return
+    messages.append({"from_chat_id": chat.id, "message_id": msg.message_id})
+    n = len(messages)
+    await msg.reply_text(
+        f"Получено {n}/5. Пришлите ещё сообщение или нажмите «Готово».",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Готово", callback_data="ad_done"),
+                                            InlineKeyboardButton("❌ Отмена", callback_data="ad_cancel")]]),
+    )
+
+
+async def handle_ad_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user = update.effective_user
+    if not query or not user:
+        return
+    data = query.data or ""
+    if not data.startswith("ad_"):
+        return
+    await query.answer()
+    draft = ad_drafts.get(user.id)
+    if data == "ad_cancel":
+        ad_drafts.pop(user.id, None)
+        await query.edit_message_text("Рассылка отменена.")
+        return
+    if data == "ad_done":
+        if not draft or not draft.get("messages"):
+            await query.edit_message_text("Сначала пришлите хотя бы 1 сообщение. Используйте /ad заново.")
+            ad_drafts.pop(user.id, None)
+            return
+        draft["stage"] = "choosing_times"
+        draft.setdefault("times", set())
+        await query.edit_message_text(
+            "Выберите время рассылки (можно несколько). Нажмите на часы, затем «Сохранить».\n"
+            "🟩 — выбрано, ⬜ — не выбрано.",
+            reply_markup=ad_time_keyboard(draft["times"]),
+        )
+        return
+    if data.startswith("ad_t:"):
+        if not draft:
+            await query.edit_message_text("Сессия истекла. Используйте /ad заново.")
+            return
+        t = data.split(":", 1)[1]
+        times = draft.setdefault("times", set())
+        if t in times:
+            times.remove(t)
+        else:
+            times.add(t)
+        await query.edit_message_reply_markup(reply_markup=ad_time_keyboard(times))
+        return
+    if data == "ad_save":
+        if not draft or not draft.get("messages"):
+            await query.edit_message_text("Нет сообщений. Используйте /ad заново.")
+            ad_drafts.pop(user.id, None)
+            return
+        times = sorted(draft.get("times", set()))
+        if not times:
+            await query.answer("Выберите хотя бы одно время.", show_alert=True)
+            return
+        ads = load_ads()
+        ad_id = str(int(datetime.now(MSK).timestamp()))
+        ads.append({
+            "id": ad_id,
+            "messages": draft["messages"],
+            "times": times,
+            "enabled": True,
+            "created_by": user.id,
+        })
+        save_ads(ads)
+        ad_drafts.pop(user.id, None)
+        await query.edit_message_text(
+            f"✅ Рассылка сохранена (id={ad_id}).\n"
+            f"Сообщений: {len(ads[-1]['messages'])}\n"
+            f"Время (МСК, ежедневно): {', '.join(times)}\n\n"
+            f"Список: /adlist\nУдалить: /addel {ad_id}"
+        )
+        return
+
+
+async def send_ads_for_time(app: Application, now: datetime) -> None:
+    hm = now.strftime("%H:%M")
+    day_key = now.strftime("%Y-%m-%d")
+    ads = load_ads()
+    for ad in ads:
+        if not ad.get("enabled", True):
+            continue
+        times = ad.get("times", [])
+        if hm not in times:
+            continue
+        sent_key = f"{day_key}@{hm}"
+        if ads_last_sent.get(str(ad.get('id'))) == sent_key:
+            continue
+        messages = ad.get("messages", [])
+        if not messages:
+            continue
+        ok = 0
+        for chat_id in chat_ids:
+            for m in messages:
+                try:
+                    await app.bot.forward_message(
+                        chat_id=chat_id,
+                        from_chat_id=m["from_chat_id"],
+                        message_id=m["message_id"],
+                    )
+                    ok += 1
+                    await asyncio.sleep(0.3)
+                except TelegramError as e:
+                    logger.warning("Не удалось переслать ad %s в %s: %s", ad.get("id"), chat_id, e)
+        ads_last_sent[str(ad.get('id'))] = sent_key
+        logger.info("Рассылка ad %s отправлена (%s пересылок) на %s МСК", ad.get('id'), ok, hm)
+
 async def scheduler_loop(app: Application) -> None:
+    last_fired = None
     while True:
         now = datetime.now(MSK)
-        when = next_slot(now)
-        logger.info("Следующая публикация: %s (МСК)", when.strftime("%Y-%m-%d %H:%M"))
-        await asyncio.sleep((when - now).total_seconds())
-        await send_scheduled(app)
-        await asyncio.sleep(10)  # защита от повторной отправки при скачке часов
+        hm = now.strftime("%H:%M")
+        key = now.strftime("%Y-%m-%d %H:%M")
+        if key != last_fired and now.second < 15:
+            # основное расписание (09:00/14:00/19:00)
+            if hm in set(cfg.get("schedule_msk", [])):
+                logger.info("Срабатывание основного расписания: %s (МСК)", key)
+                await send_scheduled(app)
+            # рекламные/пользовательские рассылки
+            try:
+                await send_ads_for_time(app, now)
+            except Exception as e:
+                logger.error("Ошибка рассылки /ad: %s", e)
+            last_fired = key
+        await asyncio.sleep(20)
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -450,6 +697,9 @@ async def on_startup(app: Application) -> None:
     await app.bot.set_my_commands([
         BotCommand("start", "Запуск / регистрация для отчётов"),
         BotCommand("status", "Статус бота"),
+        BotCommand("ad", "Создать рассылку (админ)"),
+        BotCommand("adlist", "Список рассылок"),
+        BotCommand("addel", "Удалить рассылку"),
         BotCommand("patterns", "Список запрещённых паттернов"),
         BotCommand("addpattern", "Добавить паттерн (админам)"),
         BotCommand("unrestrict", "Разблокировать пользователя (админам)"),
@@ -544,6 +794,11 @@ def main() -> None:
     app.add_handler(CommandHandler("patterns", cmd_patterns))
     app.add_handler(CommandHandler("addpattern", cmd_addpattern))
     app.add_handler(CommandHandler("unrestrict", cmd_unrestrict))
+    app.add_handler(CommandHandler("ad", cmd_ad))
+    app.add_handler(CommandHandler("adlist", cmd_adlist))
+    app.add_handler(CommandHandler("addel", cmd_addel))
+    app.add_handler(CallbackQueryHandler(handle_ad_callback, pattern=r"^ad_"))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (~filters.COMMAND), handle_ad_message))
     app.add_handler(MessageHandler(filters.ALL, moderate))
     app.post_init = on_startup
     app.post_shutdown = on_shutdown
